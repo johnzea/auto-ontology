@@ -497,3 +497,93 @@ def test_missing_reasoning_client_keeps_the_original_failure(monkeypatch: Any) -
     monkeypatch.setattr(llm_invoke, "get_llm_client", unavailable)
 
     assert llm_invoke.invoke_with_structured_output(primary, [], _Schema) is None
+
+
+class _NvClient:
+    """Stand-in for the NVIDIA client's transport object."""
+
+    def __init__(self, is_hosted: bool) -> None:
+        self.is_hosted = is_hosted
+
+
+def _fake_chat_nvidia(is_hosted: bool, replies: list[Any]) -> Any:
+    """Build a stand-in named ``ChatNVIDIA`` that returns or raises *replies* in order."""
+    from langchain_core.messages import AIMessage
+
+    sent: list[dict] = []
+
+    class ChatNVIDIA:  # noqa: N801 - matched by class name
+        model_name = "nvidia/nemotron-test"
+
+        def __init__(self) -> None:
+            self._client = _NvClient(is_hosted)
+            self.sent = sent
+
+        def bind(self, **kwargs: Any) -> Any:
+            from langchain_core.runnables import RunnableLambda
+
+            def _call(_messages: Any) -> AIMessage:
+                sent.append(kwargs)
+                reply = replies.pop(0)
+                if isinstance(reply, Exception):
+                    raise reply
+                return AIMessage(content=reply)
+
+            return RunnableLambda(_call)
+
+        def with_structured_output(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("hosted NVIDIA must not use with_structured_output")
+
+    return ChatNVIDIA()
+
+
+class _Answer(BaseModel):
+    answer: str
+
+
+def test_hosted_nvidia_sends_only_response_format() -> None:
+    llm = _fake_chat_nvidia(True, ['```json\n{"answer": "ok"}\n```'])
+    result = llm_invoke.safe_invoke_with_structured_output(
+        llm, [HumanMessage(content="q")], _Answer
+    )
+    assert result == _Answer(answer="ok")
+    assert list(llm.sent[0]) == ["response_format"]
+    assert llm.sent[0]["response_format"]["json_schema"]["name"] == "_Answer"
+
+
+def test_hosted_nvidia_timeout_is_retried_not_masked(monkeypatch: Any) -> None:
+    import requests
+
+    monkeypatch.setattr(llm_invoke.time, "sleep", lambda _s: None)
+    llm = _fake_chat_nvidia(
+        True, [requests.exceptions.ReadTimeout("read timed out"), '{"answer": "ok"}']
+    )
+    result = llm_invoke.safe_invoke_with_structured_output(
+        llm, [HumanMessage(content="q")], _Answer
+    )
+    assert result == _Answer(answer="ok")
+    assert len(llm.sent) == 2
+
+
+def test_hosted_nvidia_truncated_json_takes_the_validation_retry() -> None:
+    llm = _fake_chat_nvidia(True, ['{"answer": "o', '{"answer": "ok"}'])
+    result = llm_invoke.safe_invoke_with_structured_output(
+        llm, [HumanMessage(content="q")], _Answer
+    )
+    assert result == _Answer(answer="ok")
+
+
+def test_self_hosted_nvidia_keeps_with_structured_output() -> None:
+    llm = _fake_chat_nvidia(False, [])
+    with pytest.raises(AssertionError, match="must not use"):
+        llm_invoke._structured_runnable(llm, _Answer, {})
+
+
+def test_gateway_errors_are_retryable() -> None:
+    assert llm_invoke._is_retryable(
+        Exception("[502] Bad Gateway\nUpstream request failed.")
+    )
+    assert llm_invoke._is_retryable(Exception("[504] Gateway Timeout"))
+    assert not llm_invoke._is_retryable(
+        Exception("[400] Failed to deserialize the JSON body")
+    )

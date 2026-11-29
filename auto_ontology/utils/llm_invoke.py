@@ -5,6 +5,7 @@
 """LLM client construction and structured-output invocation wrappers."""
 
 import contextlib
+import json
 import logging
 import os
 import random
@@ -16,6 +17,7 @@ from typing import Iterator, Type, TypeVar
 import requests as _requests
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.runnables import Runnable, RunnableLambda
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from auto_ontology.utils.model_config import resolve
@@ -143,6 +145,12 @@ _RETRYABLE_TOKENS = (
     "429",
     "Too Many Requests",
     "503",
+    # Gateway errors in front of the hosted catalog ("[502] Bad Gateway /
+    # Upstream request failed.") clear on retry like a 503.
+    "502",
+    "Bad Gateway",
+    "504",
+    "Gateway Timeout",
     "ResourceExhausted",
     "Service Unavailable",
     "timed out",
@@ -251,6 +259,10 @@ def _build_client(
         max_tokens=max_tokens,
     )
     client._client.get_session_fn = lambda: _TimeoutSession(LLM_INVOKE_TIMEOUT_S)
+    # The session default above never applies: the NVIDIA client passes its own
+    # ``timeout`` (60s) on every post, so set that field too. Reasoning models on
+    # the hosted catalog routinely think for more than 60s on one call.
+    client._client.timeout = LLM_INVOKE_TIMEOUT_S
     return client
 
 
@@ -477,6 +489,76 @@ def _structured_output_kwargs(llm: BaseChatModel) -> dict:
     return {}
 
 
+def _is_hosted_nvidia(llm: object) -> bool:
+    """True for a ``ChatNVIDIA`` client pointed at NVIDIA's hosted API catalog."""
+    if type(llm).__name__ != "ChatNVIDIA":
+        return False
+    return getattr(getattr(llm, "_client", None), "is_hosted", False) is True
+
+
+def _strip_code_fence(text: str) -> str:
+    """Drop a surrounding Markdown code fence some models wrap JSON in."""
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = stripped.split("\n", 1)[1] if "\n" in stripped else ""
+        if stripped.rstrip().endswith("```"):
+            stripped = stripped.rstrip()[:-3]
+    return stripped.strip()
+
+
+def _parse_structured_content(message: BaseMessage, schema: Type[T]) -> T:
+    """Validate a JSON reply against *schema*; raises ``ValidationError`` if it fails.
+
+    Empty or truncated JSON (a reply cut off at ``max_tokens``) also raises
+    ``ValidationError``, so the caller's validation retry handles it.
+    """
+    content = message.content
+    if not isinstance(content, str):
+        content = "".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in content
+        )
+    text = _strip_code_fence(content)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        # Re-parse through pydantic so malformed JSON raises ValidationError.
+        return schema.model_validate_json(text)
+    return schema.model_validate(data)
+
+
+def _structured_runnable(
+    llm: BaseChatModel, schema: Type[T], structured_kwargs: dict
+) -> Runnable:
+    """Runnable returning *schema* objects from *llm*.
+
+    ``ChatNVIDIA.with_structured_output`` tries the OpenAI ``response_format``
+    first on the hosted catalog, then falls back to ``guided_json`` and
+    ``nvext``, and re-raises only the last error. The hosted API rejects
+    ``guided_json`` with a 400 ("unknown field `guided_json`"), so every timeout
+    or transient failure of the first attempt surfaced as that non-retryable
+    400 and skipped the timeout retry below. On the hosted catalog, send only
+    the ``response_format`` request so the original error reaches the caller.
+    """
+    if (
+        _is_hosted_nvidia(llm)
+        and isinstance(schema, type)
+        and issubclass(schema, BaseModel)
+    ):
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema.__name__,
+                "schema": schema.model_json_schema(),
+                "strict": True,
+            },
+        }
+        return llm.bind(response_format=response_format) | RunnableLambda(
+            lambda message: _parse_structured_content(message, schema)
+        )
+    return llm.with_structured_output(schema, **structured_kwargs)
+
+
 def _invoke_text_once(llm: BaseChatModel, prompt: str) -> str:
     response = llm.invoke([HumanMessage(content=prompt)])
     content = getattr(response, "content", response)
@@ -601,7 +683,7 @@ def safe_invoke_with_structured_output(
 
     for attempt in range(RETRY_MAX_ATTEMPTS):
         try:
-            model_llm = llm.with_structured_output(schema, **structured_kwargs)
+            model_llm = _structured_runnable(llm, schema, structured_kwargs)
             with _inflight_guard():
                 result = model_llm.invoke(_system_messages_first(llm, current_messages))
         except _requests.exceptions.ReadTimeout:
