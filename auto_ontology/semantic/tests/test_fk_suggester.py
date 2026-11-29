@@ -305,3 +305,28 @@ def test_declared_fk_target_is_not_suggested(
     assert "playerID" in all_columns
     assert "playerID" not in candidates
     assert "team_id" in candidates
+
+
+@patch(
+    "auto_ontology.semantic.fk_suggester.invoke_with_structured_output",
+    return_value=None,
+)
+@patch(
+    "auto_ontology.semantic.fk_suggester.get_llm_client",
+    return_value=MagicMock(),
+)
+def test_fk_review_has_room_for_reasoning_on_a_wide_table(
+    mock_client: MagicMock,
+    _mock_invoke: MagicMock,
+) -> None:
+    """A reasoning model can think for 5-8K tokens before writing the JSON;
+    at the 8192 default replies were cut off and keys were lost."""
+    from auto_ontology.semantic import fk_suggester
+
+    table = {"id": "t", "name": "orders", "schema_name": "public", "pk": []}
+    ctx = {"columns": [{"name": "customer_id", "data_type": "integer"}], "fks": []}
+
+    suggest_potential_foreign_keys(table, ctx)
+
+    assert mock_client.call_args.kwargs["max_tokens"] == fk_suggester.FK_PK_MAX_TOKENS
+    assert fk_suggester.FK_PK_MAX_TOKENS >= 16384

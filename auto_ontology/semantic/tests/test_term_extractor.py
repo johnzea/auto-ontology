@@ -175,3 +175,23 @@ def test_a_real_proposal_is_not_marked_as_a_placeholder() -> None:
     )
 
     assert result.fallback_reason is None
+
+
+def test_term_proposal_has_room_for_reasoning_and_a_wide_table(monkeypatch) -> None:
+    """A reasoning model thinks before it answers; at 4096 tokens wide tables
+    were cut off mid-JSON and fell back to a placeholder."""
+    budgets: list[int] = []
+
+    def fake_client(**kwargs: object) -> object:
+        budgets.append(kwargs["max_tokens"])
+        return object()
+
+    monkeypatch.setattr(term_extractor, "get_llm_client", fake_client)
+    monkeypatch.setattr(
+        term_extractor, "invoke_with_structured_output", lambda *a, **k: None
+    )
+
+    term_extractor.extract_term({"name": "ibp_location_product"}, {}, _specs())
+
+    assert budgets == [term_extractor.TERM_EXTRACTION_MAX_TOKENS]
+    assert term_extractor.TERM_EXTRACTION_MAX_TOKENS >= 12288

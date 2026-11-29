@@ -30,6 +30,13 @@ from auto_ontology.semantic.models import (
 
 logger = logging.getLogger(__name__)
 
+# Output budget for the per-table Term proposal. A reasoning model spends most of
+# it thinking before it answers, and a 40-column table's JSON alone runs past
+# 1K tokens; at 4096 wide tables were cut off mid-JSON and fell back to a
+# placeholder. Only what the model uses is billed, so a narrow table costs the
+# same under a higher ceiling.
+TERM_EXTRACTION_MAX_TOKENS = 12288
+
 _INVALID = {"unnamed", "unknown", "none", ""}
 
 
@@ -277,7 +284,7 @@ def extract_term(
         f"{domain_block}"
     )
     result = invoke_with_structured_output(
-        get_llm_client(temperature=0.0, max_tokens=4096),
+        get_llm_client(temperature=0.0, max_tokens=TERM_EXTRACTION_MAX_TOKENS),
         [SystemMessage(content=_SYSTEM), HumanMessage(content=prompt)],
         RawTableTermsResult,
     )

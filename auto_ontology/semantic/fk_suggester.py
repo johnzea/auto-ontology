@@ -25,6 +25,12 @@ from auto_ontology.semantic.models import (
 
 logger = logging.getLogger(__name__)
 
+# Output budget for the FK/PK review. A reasoning model can spend 5-8K tokens
+# thinking about a wide table before writing the JSON, so the 8192 default cut
+# replies off mid-JSON and the table lost its key suggestions. Only what the
+# model uses is billed.
+FK_PK_MAX_TOKENS = 16384
+
 _SYSTEM = """\
 You review relational table metadata and produce three outputs:
 
@@ -181,7 +187,7 @@ def suggest_potential_foreign_keys(
     )
 
     result = invoke_with_structured_output(
-        get_llm_client(temperature=0.0),
+        get_llm_client(temperature=0.0, max_tokens=FK_PK_MAX_TOKENS),
         [SystemMessage(content=_SYSTEM), HumanMessage(content=prompt)],
         FkAndPkResult,
     )
