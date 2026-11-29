@@ -192,6 +192,11 @@ def suggest_potential_foreign_keys(
         FkAndPkResult,
     )
     if result is None:
+        logger.warning(
+            "FK/PK review for table %s returned no structured result; "
+            "continuing without key suggestions",
+            table.get("name"),
+        )
         return PotentialFkResult()
 
     llm_pk_names = {
