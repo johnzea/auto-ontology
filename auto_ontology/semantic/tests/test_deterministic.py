@@ -154,3 +154,24 @@ def test_fk_targets_deduped() -> None:
         {"target_table": "products"},
     ]
     assert fk_target_table_names(fks) == ["customers", "products"]
+
+
+def test_column_descriptions_have_room_for_reasoning(monkeypatch) -> None:
+    """A reasoning model thinks before describing each column; at the 8192
+    default wide batches were cut off mid-JSON and lost every description."""
+    from auto_ontology.semantic import deterministic
+
+    budgets: list[int] = []
+
+    def fake_client(**kwargs: object) -> object:
+        budgets.append(kwargs["max_tokens"])
+        return object()
+
+    monkeypatch.setattr(deterministic, "get_llm_client", fake_client)
+    monkeypatch.setattr(
+        deterministic, "invoke_with_structured_output", lambda *a, **k: None
+    )
+
+    assert deterministic.describe_columns("system", "prompt", ["a"]) == {}
+    assert budgets == [deterministic.COLUMN_DESCRIPTION_MAX_TOKENS]
+    assert deterministic.COLUMN_DESCRIPTION_MAX_TOKENS >= 16384

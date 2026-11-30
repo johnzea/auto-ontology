@@ -822,3 +822,28 @@ def test_declared_fk_onto_the_column_itself_is_rejected() -> None:
         assert semantic_fk.resolve_semantic_fks("database") == 0
 
     merge.assert_not_called()
+
+
+def test_fk_target_pick_has_room_for_reasoning(monkeypatch) -> None:
+    """The answer is one id, but a reasoning model thinks first; at 4096 tokens
+    replies were cut off mid-JSON and the column went unlinked."""
+    from auto_ontology.semantic import semantic_fk
+
+    budgets: list[int] = []
+
+    def fake_client(**kwargs: object) -> object:
+        budgets.append(kwargs["max_tokens"])
+        return object()
+
+    monkeypatch.setattr(semantic_fk, "get_llm_client", fake_client)
+    monkeypatch.setattr(
+        semantic_fk, "invoke_with_structured_output", lambda *a, **k: None
+    )
+
+    semantic_fk._llm_pick_hit(
+        {"name": "customerid", "table_name": "orders"},
+        [{"metadata": {"id": "c1"}, "text": "customers.id"}],
+    )
+
+    assert budgets == [semantic_fk.FK_HIT_SELECTION_MAX_TOKENS]
+    assert semantic_fk.FK_HIT_SELECTION_MAX_TOKENS >= 12288

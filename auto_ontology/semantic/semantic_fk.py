@@ -88,6 +88,11 @@ from auto_ontology.vdb import get_semantic_vdb
 
 logger = logging.getLogger(__name__)
 
+# Output budget for picking an FK target among vector-search hits. The answer
+# is short, but a reasoning model thinks first; at 4096 replies were cut off
+# mid-JSON and the column went unlinked. Only what the model uses is billed.
+FK_HIT_SELECTION_MAX_TOKENS = 12288
+
 _EMBED_ENDPOINT = resolve("EMBED", "ENDPOINT")
 _EMBED_MODEL = resolve("EMBED", "MODEL")
 _NVIDIA_API_KEY = resolve("EMBED", "API_KEY")
@@ -878,7 +883,7 @@ def _llm_pick_hit(
     )
 
     result = invoke_with_structured_output(
-        get_llm_client(max_tokens=4096),
+        get_llm_client(max_tokens=FK_HIT_SELECTION_MAX_TOKENS),
         [SystemMessage(content=system_prompt), HumanMessage(content=human_text)],
         FkHitSelection,
     )

@@ -25,6 +25,11 @@ from auto_ontology.utils.llm_invoke import (
 
 logger = logging.getLogger(__name__)
 
+# Output budget for one column-description batch. A reasoning model thinks
+# before writing a description per column; at the 8192 default wide batches
+# were cut off mid-JSON and lost every description. Only what is used is billed.
+COLUMN_DESCRIPTION_MAX_TOKENS = 16384
+
 # Wide tables make the model emit one JSON object per column in a single
 # structured-output response; large batches generate too many tokens and time
 # out. Bucket columns into small batches and describe them concurrently so one
@@ -140,7 +145,7 @@ def describe_columns(
     """
     try:
         result = invoke_with_structured_output(
-            get_llm_client(temperature=0.0),
+            get_llm_client(temperature=0.0, max_tokens=COLUMN_DESCRIPTION_MAX_TOKENS),
             [
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=prompt),
