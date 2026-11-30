@@ -269,19 +269,35 @@ class PostgresDatabase(SQLDatabase):
         """)
 
     def get_pks(self) -> pd.DataFrame:
+        """One row per column of every declared primary key, in key order.
+
+        Read from ``pg_constraint`` for the reason given on :meth:`get_fks`:
+        ``information_schema.table_constraints`` hides constraints from a role
+        that holds only ``SELECT``, so a read-only catalog user saw no primary
+        keys at all and every table was catalogued without one.
+
+        ``ordinal_position`` is the column's place in the key, from ``unnest``
+        over ``conkey`` -- not its place in the table -- so a composite key
+        declared in a different order from the columns keeps its own order.
+        Keys of tables that are not catalogued are dropped later, in
+        ``add_pks``.
+        """
         return self.execute("""
             SELECT
-                kcu.table_schema         AS table_schema,
-                kcu.table_name           AS table_name,
-                kcu.column_name          AS column_name,
-                kcu.ordinal_position     AS ordinal_position
-            FROM information_schema.table_constraints tc
-            JOIN information_schema.key_column_usage kcu
-              ON tc.constraint_name = kcu.constraint_name
-             AND tc.table_schema    = kcu.table_schema
-            WHERE tc.constraint_type = 'PRIMARY KEY'
-              AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')
-            ORDER BY kcu.table_schema, kcu.table_name, kcu.ordinal_position
+                ns.nspname        AS table_schema,
+                rel.relname       AS table_name,
+                col.attname       AS column_name,
+                key.ordinal_position::int AS ordinal_position
+            FROM pg_constraint con
+            CROSS JOIN LATERAL unnest(con.conkey)
+                WITH ORDINALITY AS key(attnum, ordinal_position)
+            JOIN pg_class rel     ON rel.oid = con.conrelid
+            JOIN pg_namespace ns  ON ns.oid = rel.relnamespace
+            JOIN pg_attribute col ON col.attrelid = con.conrelid
+                                 AND col.attnum = key.attnum
+            WHERE con.contype = 'p'
+              AND ns.nspname NOT IN ('pg_catalog', 'information_schema')
+            ORDER BY table_schema, table_name, ordinal_position
         """)
 
     def get_fks(self) -> pd.DataFrame:

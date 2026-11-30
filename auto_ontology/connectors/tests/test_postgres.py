@@ -359,6 +359,46 @@ def test_select_only_role_sees_foreign_keys(fk_shapes_db: str) -> None:
         connector.close()
 
 
+def _pk_rows(connector: PostgresDatabase) -> list[list[object]]:
+    pks = connector.get_pks()
+    return pks[
+        ["table_schema", "table_name", "column_name", "ordinal_position"]
+    ].values.tolist()
+
+
+# ``w.bins`` declares its key (warehouse_id, bin_no), the reverse of its column
+# order, so the positions prove they come from the key and not the table.
+_EXPECTED_PK_ROWS = [
+    ["s", "customers", "id", 1],
+    ["w", "bins", "warehouse_id", 1],
+    ["w", "bins", "bin_no", 2],
+    ["w", "warehouses", "id", 1],
+]
+
+
+def test_primary_keys_come_back_in_key_order(fk_shapes_db: str) -> None:
+    connector = create_connector(_admin_dsn(fk_shapes_db))
+    try:
+        assert _pk_rows(connector) == _EXPECTED_PK_ROWS
+    finally:
+        connector.close()
+
+
+def test_select_only_role_sees_primary_keys(fk_shapes_db: str) -> None:
+    """``information_schema.table_constraints`` hides constraints from a role
+    that holds only ``SELECT``; a read-only catalog user must still see them.
+    Reading it there catalogued every table of such a database with no key."""
+    host = os.environ.get("POSTGRES_HOST", "localhost")
+    port = os.environ.get("POSTGRES_PORT", "5432")
+    connector = create_connector(
+        f"postgresql://{fk_shapes_db}_reader:reader@{host}:{port}/{fk_shapes_db}"
+    )
+    try:
+        assert _pk_rows(connector) == _EXPECTED_PK_ROWS
+    finally:
+        connector.close()
+
+
 @pytest.mark.parametrize(
     "sql",
     [
