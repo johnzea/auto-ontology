@@ -21,7 +21,7 @@ from auto_ontology.semantic.term_families import resolve_term_families
 from auto_ontology.semantic.unmatched_fks import attach_unmatched_fk_columns
 
 from auto_ontology.semantic.pipeline import compile_semantic_layer
-from auto_ontology.utils.llm_invoke import limit_inflight
+from auto_ontology.utils.llm_invoke import limit_inflight, rate_limit_patience
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,9 @@ def run_semantic_compilation(
 
     Returns the number of tables processed.
     """
-    with limit_inflight(SEMANTIC_LLM_MAX_INFLIGHT):
+    # A compilation runs unattended for hours, so a rate limit is waited out
+    # rather than turned into placeholder Terms and missing descriptions.
+    with limit_inflight(SEMANTIC_LLM_MAX_INFLIGHT), rate_limit_patience():
         return _run_semantic_compilation(database_name, domain_summary=domain_summary)
 
 

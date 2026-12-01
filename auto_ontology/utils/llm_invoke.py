@@ -9,10 +9,11 @@ import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 import weakref
-from typing import Iterator, Type, TypeVar
+from typing import Callable, Iterator, Type, TypeVar
 
 import requests as _requests
 from langchain_core.language_models import BaseChatModel
@@ -138,6 +139,126 @@ def _inflight_guard() -> "contextlib.AbstractContextManager[object]":
     """The active concurrency bound, or a no-op when unbounded."""
     semaphore = _INFLIGHT
     return semaphore if semaphore is not None else contextlib.nullcontext()
+
+
+# Rate limits (HTTP 429) during semantic compilation. A free-tier endpoint can
+# refuse every request for many minutes once a long compilation outruns its
+# quota; the short retries below give up within seconds, so each refused call
+# became a placeholder Term or a missing description. Inside a
+# `rate_limit_patience` block a 429 instead pauses *every* LLM call in the
+# process -- one cooldown shared by all worker threads, so they stop hammering
+# the endpoint together -- and the call is tried again after the pause.
+# Outside such a block (answering a user's question) nothing changes: a 429
+# takes the usual short retries, because a person is waiting on the answer.
+RATE_LIMIT_MAX_WAITS = int(os.environ.get("LLM_RATE_LIMIT_MAX_WAITS", "5"))
+RATE_LIMIT_BASE_WAIT_S = float(os.environ.get("LLM_RATE_LIMIT_BASE_WAIT_S", "30"))
+RATE_LIMIT_MAX_WAIT_S = float(os.environ.get("LLM_RATE_LIMIT_MAX_WAIT_S", "300"))
+
+_PATIENCE_LOCK = threading.Lock()
+_PATIENT_BLOCKS = 0
+_COOLDOWN_LOCK = threading.Lock()
+_COOLDOWN_UNTIL = 0.0  # time.monotonic() before which no LLM call is sent
+
+_HTTP_429 = re.compile(r"\b429\b")
+
+
+@contextlib.contextmanager
+def rate_limit_patience() -> Iterator[None]:
+    """Wait out HTTP 429s for the duration of the block instead of failing fast.
+
+    Process-wide, like `limit_inflight`, because the calls it covers run on
+    worker threads the caller does not own. Blocks may nest or overlap.
+    """
+    global _PATIENT_BLOCKS
+    with _PATIENCE_LOCK:
+        _PATIENT_BLOCKS += 1
+    try:
+        yield
+    finally:
+        with _PATIENCE_LOCK:
+            _PATIENT_BLOCKS -= 1
+
+
+def _rate_limit_wait_budget() -> int:
+    """How many 429 pauses one call may take: 0 outside a patience block."""
+    return max(RATE_LIMIT_MAX_WAITS, 0) if _PATIENT_BLOCKS > 0 else 0
+
+
+def _is_rate_limited(e: Exception) -> bool:
+    """Whether *e* is an HTTP 429 / rate-limit refusal."""
+    if type(e).__name__ == "RateLimitError":
+        return True
+    message = str(e)
+    return "Too Many Requests" in message or bool(_HTTP_429.search(message))
+
+
+def _retry_after_s(e: Exception) -> float | None:
+    """The server's Retry-After, in seconds, when the error carries one."""
+    headers = getattr(getattr(e, "response", None), "headers", None)
+    if not headers:
+        return None
+    try:
+        value = float(headers.get("Retry-After") or headers.get("retry-after"))
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _rate_limit_delay(e: Exception, wait_number: int) -> float:
+    """Pause before retry *wait_number* (1-based): Retry-After, else doubling."""
+    delay = _retry_after_s(e)
+    if delay is None:
+        delay = RATE_LIMIT_BASE_WAIT_S * 2 ** (wait_number - 1)
+    return min(delay, RATE_LIMIT_MAX_WAIT_S) + random.uniform(0, 1)
+
+
+def _extend_cooldown(delay: float) -> float:
+    """Hold every LLM call for at least *delay* seconds; returns the time left."""
+    global _COOLDOWN_UNTIL
+    with _COOLDOWN_LOCK:
+        now = time.monotonic()
+        _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL, now + delay)
+        return _COOLDOWN_UNTIL - now
+
+
+def _await_cooldown() -> None:
+    """Sleep until any shared rate-limit cooldown has passed."""
+    while True:
+        remaining = _COOLDOWN_UNTIL - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(remaining)
+
+
+R = TypeVar("R")
+
+
+def _invoke_guarded(call: Callable[[], R], label: str) -> R:
+    """Run *call* under the inflight bound, pausing on 429s inside a patience block.
+
+    Pausing happens outside the bound, so a waiting call does not hold a slot.
+    Anything other than a 429, or a 429 once the pauses run out, is raised to
+    the caller's own retry handling unchanged.
+    """
+    waits = 0
+    while True:
+        _await_cooldown()
+        try:
+            with _inflight_guard():
+                return call()
+        except Exception as e:
+            budget = _rate_limit_wait_budget()
+            if waits >= budget or not _is_rate_limited(e):
+                raise
+            waits += 1
+            remaining = _extend_cooldown(_rate_limit_delay(e, waits))
+            logger.warning(
+                "Rate limited (429) for %s — pausing LLM calls for %.0fs (pause %d/%d)",
+                label,
+                remaining,
+                waits,
+                budget,
+            )
 
 
 # Substrings that indicate a transient, retryable server condition.
@@ -591,8 +712,7 @@ def _safe_invoke_text(llm: BaseChatModel, prompt: str) -> str:
     messages = [HumanMessage(content=prompt)]
     for attempt in range(RETRY_MAX_ATTEMPTS):
         try:
-            with _inflight_guard():
-                response = llm.invoke(messages)
+            response = _invoke_guarded(lambda: llm.invoke(messages), "text")
             content = getattr(response, "content", response)
             return content if isinstance(content, str) else str(content)
         except _requests.exceptions.ReadTimeout:
@@ -684,8 +804,8 @@ def safe_invoke_with_structured_output(
     for attempt in range(RETRY_MAX_ATTEMPTS):
         try:
             model_llm = _structured_runnable(llm, schema, structured_kwargs)
-            with _inflight_guard():
-                result = model_llm.invoke(_system_messages_first(llm, current_messages))
+            prompt = _system_messages_first(llm, current_messages)
+            result = _invoke_guarded(lambda: model_llm.invoke(prompt), schema_name)
         except _requests.exceptions.ReadTimeout:
             logger.error(
                 "LLM invoke timed out after %ds on attempt %d/%d for %s",

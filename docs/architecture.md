@@ -147,7 +147,10 @@ yet, so terms you've edited are kept.
 
 `auto_ontology/semantic/visit_enter.py` (`process_table`), three tables at a
 time. All LLM calls in compilation use the `REASONING` model, capped at
-`SEMANTIC_LLM_MAX_INFLIGHT` (6) concurrent requests.
+`SEMANTIC_LLM_MAX_INFLIGHT` (6) concurrent requests. An HTTP 429 during
+compilation pauses every LLM call in the process and retries it, doubling from
+30s up to 300s over at most five pauses (`LLM_RATE_LIMIT_*`), so a rate-limited
+endpoint slows the run down instead of leaving placeholder Terms.
 
 | Step | Kind | Default | Controlled by |
 | --- | --- | --- | --- |

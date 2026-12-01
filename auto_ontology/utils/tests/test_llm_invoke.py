@@ -587,3 +587,131 @@ def test_gateway_errors_are_retryable() -> None:
     assert not llm_invoke._is_retryable(
         Exception("[400] Failed to deserialize the JSON body")
     )
+
+
+@pytest.fixture
+def _no_cooldown(monkeypatch: Any) -> list[float]:
+    """Record sleeps instead of taking them, starting with no cooldown in force."""
+    slept: list[float] = []
+    clock = [1000.0]
+
+    def _sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(llm_invoke.time, "sleep", _sleep)
+    monkeypatch.setattr(llm_invoke.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(llm_invoke.random, "uniform", lambda _a, _b: 0.0)
+    monkeypatch.setattr(llm_invoke, "_COOLDOWN_UNTIL", 0.0)
+    return slept
+
+
+def _too_many_requests() -> Exception:
+    return Exception(
+        "[429] Too Many Requests\n{'status': 429, 'title': 'Too Many Requests'}"
+    )
+
+
+def test_a_rate_limited_compilation_call_waits_and_succeeds(
+    _no_cooldown: list[float],
+) -> None:
+    """Three 429s in a row used to exhaust the retries and leave a placeholder."""
+    llm = _fake_chat_nvidia(
+        True,
+        [
+            _too_many_requests(),
+            _too_many_requests(),
+            _too_many_requests(),
+            '{"answer": "ok"}',
+        ],
+    )
+    with llm_invoke.rate_limit_patience():
+        result = llm_invoke.safe_invoke_with_structured_output(
+            llm, [HumanMessage(content="q")], _Answer
+        )
+    assert result == _Answer(answer="ok")
+    assert _no_cooldown == [30.0, 60.0, 120.0]
+
+
+def test_rate_limit_pauses_are_capped(_no_cooldown: list[float]) -> None:
+    llm = _fake_chat_nvidia(True, [_too_many_requests()] * 5 + ['{"answer": "ok"}'])
+    with llm_invoke.rate_limit_patience():
+        llm_invoke.safe_invoke_with_structured_output(
+            llm, [HumanMessage(content="q")], _Answer
+        )
+    assert _no_cooldown == [30.0, 60.0, 120.0, 240.0, 300.0]
+
+
+def test_the_servers_retry_after_is_honoured(_no_cooldown: list[float]) -> None:
+    class RateLimitError(Exception):
+        def __init__(self) -> None:
+            super().__init__("rate limited")
+            self.response = MagicMock(headers={"Retry-After": "7"})
+
+    llm = _fake_chat_nvidia(True, [RateLimitError(), '{"answer": "ok"}'])
+    with llm_invoke.rate_limit_patience():
+        llm_invoke.safe_invoke_with_structured_output(
+            llm, [HumanMessage(content="q")], _Answer
+        )
+    assert _no_cooldown == [7.0]
+
+
+def test_outside_a_compilation_a_rate_limit_fails_fast(
+    _no_cooldown: list[float],
+) -> None:
+    """A person waiting on an answer must not sit through minutes of pauses."""
+    llm = _fake_chat_nvidia(True, [_too_many_requests()] * 3)
+    with pytest.raises(Exception, match="429"):
+        llm_invoke.safe_invoke_with_structured_output(
+            llm, [HumanMessage(content="q")], _Answer
+        )
+    assert all(seconds < 10 for seconds in _no_cooldown)
+
+
+def test_one_rate_limit_pauses_every_caller(_no_cooldown: list[float]) -> None:
+    """Other threads hold off too, instead of hitting the endpoint during the pause."""
+    with llm_invoke.rate_limit_patience():
+        llm_invoke._extend_cooldown(30.0)
+    llm = _fake_chat_nvidia(True, ['{"answer": "ok"}'])
+    llm_invoke.safe_invoke_with_structured_output(
+        llm, [HumanMessage(content="q")], _Answer
+    )
+    assert _no_cooldown == [30.0]
+
+
+def test_other_errors_are_not_mistaken_for_rate_limits() -> None:
+    assert llm_invoke._is_rate_limited(_too_many_requests())
+    assert not llm_invoke._is_rate_limited(Exception("[503] Service Unavailable"))
+    assert not llm_invoke._is_rate_limited(Exception("table has 14290 rows"))
+
+
+def test_text_calls_wait_out_rate_limits_too(_no_cooldown: list[float]) -> None:
+    from langchain_core.messages import AIMessage
+
+    replies: list[Any] = [_too_many_requests(), AIMessage(content="hello")]
+
+    class _Llm:
+        def invoke(self, _messages: Any) -> Any:
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+    with llm_invoke.rate_limit_patience():
+        text = llm_invoke._safe_invoke_text(_Llm(), "q")  # type: ignore[arg-type]
+    assert text == "hello"
+    assert _no_cooldown == [30.0]
+
+
+def test_compilation_runs_with_rate_limit_patience(monkeypatch: Any) -> None:
+    from auto_ontology.semantic import compile as compile_module
+
+    seen: list[int] = []
+    monkeypatch.setattr(
+        compile_module,
+        "_run_semantic_compilation",
+        lambda *_a, **_k: seen.append(llm_invoke._rate_limit_wait_budget()) or 0,
+    )
+    compile_module.run_semantic_compilation("db")
+    assert seen == [llm_invoke.RATE_LIMIT_MAX_WAITS]
+    assert llm_invoke._rate_limit_wait_budget() == 0
